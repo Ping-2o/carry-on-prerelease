@@ -18,7 +18,9 @@
  */
 plugins {
     id("com.android.library")
-    id("org.jetbrains.kotlin.android")
+    // AGP 9 has built-in Kotlin: applying org.jetbrains.kotlin.android is an
+    // error (the app module already dropped it). Keep only the Compose plugin
+    // where Compose is actually used.
     id("maven-publish")
     id("signing")
 }
