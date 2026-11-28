@@ -118,10 +118,10 @@ jobs:
             mkdir -p "$ANDROID_HOME/ndk"
             tar -xzf "$HOME/ndk-cache.tgz" -C "$ANDROID_HOME/ndk"
           elif [ ! -d "$ANDROID_HOME/ndk/$NDK_VERSION" ]; then
-            yes | "$SDKM" --install "ndk;$NDK_VERSION" > /dev/null
+            { yes || true; } | "$SDKM" --install "ndk;$NDK_VERSION" > /dev/null
             tar -czf "$HOME/ndk-cache.tgz" -C "$ANDROID_HOME/ndk" "$NDK_VERSION"
           fi
-          yes | "$SDKM" --install "platforms;android-35" "build-tools;35.0.0" "cmake;3.22.1" > /dev/null
+          { yes || true; } | "$SDKM" --install "platforms;android-35" "build-tools;35.0.0" "cmake;3.22.1" > /dev/null
       - name: Cross-compile + fetch the engine .so (default engine, no Kiwix)
         run: apps/android/Scripts/fetch_engine_lib.sh
         env:
