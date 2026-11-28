@@ -314,7 +314,7 @@ jobs:
           NOT notarized) as .zip + .dmg, and the Swift package with a
           checksum-pinned prebuilt xcframework. SHA256SUMS-* covers every asset.
 
-          **Labels:** `UNSIGNED` (Android / AAR), `OBSERVED (LOCAL)` ad-hoc
+          **Labels:** \`UNSIGNED\` (Android / AAR), \`OBSERVED (LOCAL)\` ad-hoc
           (macOS). This is **not** PLAT-006 distribution signing or notarization;
           no platform is "supported" — §30 acceptance is unrun (spec §2).
           Install verification on a clean device / Mac is still required.
