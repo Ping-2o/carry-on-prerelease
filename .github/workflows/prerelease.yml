@@ -1,0 +1,338 @@
+# Pre-release binaries — EVERY distributable in one GitHub pre-release.
+#
+# Trigger: a pre-v* tag or workflow_dispatch (manual runs get a generated tag).
+# Unlike release.yml / sdk-release.yml (signed, draft, gated on secrets), this
+# workflow always builds and always publishes, with NO signing secrets:
+#   • Android APK (debug + unsigned release), AAB (unsigned), Kotlin AAR (unsigned)
+#   • macOS CarryOn.app (ad-hoc signed) as .zip + .dmg — LOCAL-ONLY, not notarized
+#   • Swift package (CarryOnKit sources + prebuilt xcframework, checksum-pinned)
+# Every asset gets SHA256SUMS; the release notes say UNSIGNED / LOCAL-ONLY.
+#
+# Labels law (spec §2): a pre-release built here is not PLAT-006 evidence. No
+# platform is "supported" (§30 acceptance unrun); no binary here is a signed
+# distribution artifact. The Kiwix backend is never enabled (licensing).
+
+name: Pre-release binaries
+
+on:
+  push:
+    tags: ["pre-v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Pre-release tag to create/use (default: pre-v<SDK>-pre.<run>)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: prerelease-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  NDK_VERSION: "27.2.12479018"
+
+jobs:
+  version:
+    name: Resolve version + tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      tag: ${{ steps.v.outputs.tag }}
+      is_tag: ${{ steps.v.outputs.is_tag }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: v
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK="$(awk -F'"' '/public static let version = / { print $2 }' sdk/swift/Sources/CarryOnKit/KitVersion.swift)"
+          [ -n "$SDK" ] || { echo "::error::cannot read the SDK version"; exit 1; }
+          case "$GITHUB_REF" in
+            refs/tags/pre-v*)
+              V="${GITHUB_REF_NAME#pre-v}"
+              TAG="$GITHUB_REF_NAME"
+              IS_TAG=true
+              ;;
+            *)
+              V="$SDK-pre.${GITHUB_RUN_NUMBER}"
+              TAG="${INPUT_TAG:-pre-v$V}"
+              IS_TAG=false
+              ;;
+          esac
+          case "$TAG" in
+            pre-v*) ;;
+            *) echo "::error::tag '$TAG' must start with pre-v"; exit 1 ;;
+          esac
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "is_tag=$IS_TAG" >> "$GITHUB_OUTPUT"
+          echo "Version $V → pre-release $TAG (tag push: $IS_TAG)"
+
+  android:
+    name: Android — debug/unsigned APK, AAB, Kotlin AAR
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      V: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-read-only: false
+      - name: NDK cache (same tarball key as ci.yml / release.yml)
+        uses: actions/cache@v6
+        with:
+          path: ~/ndk-cache.tgz
+          key: android-ndk-${{ env.NDK_VERSION }}
+      - name: Install NDK + SDK components
+        shell: bash
+        run: |
+          set -e
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKM" ]; then
+            cd "$RUNNER_TEMP"
+            curl -sS -o cmdtools.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+            unzip -q cmdtools.zip -d cmdtools-tmp
+            mkdir -p "$ANDROID_HOME/cmdline-tools"
+            mv cmdtools-tmp/cmdline-tools "$ANDROID_HOME/cmdline-tools/latest"
+            cd "$GITHUB_WORKSPACE"
+          fi
+          if [ -f "$HOME/ndk-cache.tgz" ]; then
+            mkdir -p "$ANDROID_HOME/ndk"
+            tar -xzf "$HOME/ndk-cache.tgz" -C "$ANDROID_HOME/ndk"
+          elif [ ! -d "$ANDROID_HOME/ndk/$NDK_VERSION" ]; then
+            yes | "$SDKM" --install "ndk;$NDK_VERSION" > /dev/null
+            tar -czf "$HOME/ndk-cache.tgz" -C "$ANDROID_HOME/ndk" "$NDK_VERSION"
+          fi
+          yes | "$SDKM" --install "platforms;android-35" "build-tools;35.0.0" "cmake;3.22.1" > /dev/null
+      - name: Cross-compile + fetch the engine .so (default engine, no Kiwix)
+        run: apps/android/Scripts/fetch_engine_lib.sh
+        env:
+          NDK: /usr/local/lib/android/sdk/ndk/${{ env.NDK_VERSION }}
+          WORK: ${{ github.workspace }}
+      - name: Build app (APK + AAB) and SDK AAR — no signing secrets, all UNSIGNED
+        working-directory: apps/android
+        run: ./gradlew :app:assembleDebug :app:assembleRelease :app:bundleRelease :carryon-kit:assembleRelease --no-daemon
+      - name: Collect + checksum (honest -unsigned / -debug suffixes)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp apps/android/app/build/outputs/apk/debug/app-debug.apk "dist/carry-on-android-$V-debug.apk"
+          cp apps/android/app/build/outputs/apk/release/app-release-unsigned.apk "dist/carry-on-android-$V-unsigned.apk"
+          cp apps/android/app/build/outputs/bundle/release/app-release.aab "dist/carry-on-android-$V-unsigned.aab"
+          cp apps/android/carryon-kit/build/outputs/aar/carryon-kit-release.aar "dist/carryon-kit-$V-unsigned.aar"
+          (cd dist && sha256sum ./*.apk ./*.aab ./*.aar > SHA256SUMS-android.txt)
+          cat dist/SHA256SUMS-android.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: prerelease-android
+          path: dist/
+          retention-days: 14
+
+  macos:
+    name: macOS — CarryOn.app (ad-hoc), .zip + .dmg
+    needs: version
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/carryon-target
+      V: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build + vendor the engine dylib
+        run: apps/macos/Scripts/build_engine.sh
+      - name: Assemble the bundle (ad-hoc signed + headless smoke gate)
+        run: apps/macos/Scripts/make_app.sh
+      - name: Stamp the pre-release version
+        run: |
+          set -e
+          PLIST=apps/macos/dist/CarryOn.app/Contents/Info.plist
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${V%%-*}" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $GITHUB_RUN_NUMBER" "$PLIST"
+          codesign --force --sign - --deep apps/macos/dist/CarryOn.app
+          codesign --verify --strict --deep apps/macos/dist/CarryOn.app
+      - name: Zip + dmg + checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          ditto -c -k --keepParent apps/macos/dist/CarryOn.app "dist/carry-on-macos-$V-unsigned.zip"
+          hdiutil create -volname "Carry-On" -srcfolder apps/macos/dist/CarryOn.app -ov -format UDZO "dist/carry-on-macos-$V-unsigned.dmg"
+          (cd dist && shasum -a 256 ./*.zip ./*.dmg > SHA256SUMS-macos.txt)
+          cat dist/SHA256SUMS-macos.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: prerelease-macos
+          path: dist/
+          retention-days: 14
+
+  swift:
+    name: Swift SDK — sources + checksum-pinned xcframework
+    needs: version
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/carryon-target
+      V: ${{ needs.version.outputs.version }}
+      TAG: ${{ needs.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the static engine + xcframework (default engine, no Kiwix)
+        run: sdk/swift/Scripts/build_engine_static.sh
+      - name: SDK sources still match the app package
+        run: sdk/swift/Scripts/sync_from_app.sh --check
+      - name: Zip the engine + compute the SwiftPM checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          ZIP="CarryOnEngine-$V.xcframework.zip"
+          (cd sdk/swift/Vendor && ditto -c -k --keepParent CarryOnEngine.xcframework "$GITHUB_WORKSPACE/dist/$ZIP")
+          SUM="$(cd sdk/swift && swift package compute-checksum "$GITHUB_WORKSPACE/dist/$ZIP")"
+          [ -n "$SUM" ] || { echo "::error::empty checksum"; exit 1; }
+          echo "$SUM  $ZIP" > "dist/$ZIP.checksum"
+          echo "ZIP=$ZIP" >> "$GITHUB_ENV"
+          echo "SUM=$SUM" >> "$GITHUB_ENV"
+      - name: Build + assemble the SwiftPM distribution tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          ABI="$(awk '/^#define CARRYON_ABI_MINOR/ { gsub("u", "", $3); print $3 }' crates/carryon-ffi/include/carryon.h)"
+          TREE="$RUNNER_TEMP/CarryOnKit"
+          rm -rf "$TREE"
+          mkdir -p "$TREE/Sources"
+          cp -R sdk/swift/Sources/CCarryon sdk/swift/Sources/CarryOnKit "$TREE/Sources/"
+          cp LICENSE-MIT LICENSE-APACHE "$TREE/"
+          write_manifest() {
+          cat > "$TREE/Package.swift" <<EOF
+          // swift-tools-version:5.9
+          // CarryOnKit $V (engine ABI 1.$ABI). Generated by prerelease.yml.
+          // Pre-release: the engine archive is NOT signed/notarized (LOCAL-ONLY).
+          import PackageDescription
+
+          let package = Package(
+              name: "CarryOnKit",
+              platforms: [.macOS(.v14)],
+              products: [
+                  .library(name: "CarryOnKit", targets: ["CarryOnKit"]),
+              ],
+              targets: [
+                  $1,
+                  .target(
+                      name: "CCarryon",
+                      dependencies: ["CarryOnEngine"],
+                      publicHeadersPath: "include",
+                      linkerSettings: [
+                          .linkedFramework("Security"),
+                          .linkedFramework("CoreFoundation"),
+                          .linkedLibrary("resolv"),
+                      ]
+                  ),
+                  .target(name: "CarryOnKit", dependencies: ["CCarryon"]),
+              ]
+          )
+          EOF
+          }
+          # 1) Prove the trimmed tree builds against the archive we just zipped.
+          cp -R sdk/swift/Vendor/CarryOnEngine.xcframework "$TREE/"
+          write_manifest '.binaryTarget(name: "CarryOnEngine", path: "CarryOnEngine.xcframework")'
+          swift build --package-path "$TREE"
+          cp "$TREE/Package.swift" "dist/Package-$V-local.swift"
+          rm -rf "$TREE/CarryOnEngine.xcframework" "$TREE/.build"
+          # 2) The shipped tree: remote archive pinned by checksum at release URL.
+          URL="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$ZIP"
+          write_manifest ".binaryTarget(name: \"CarryOnEngine\", url: \"$URL\", checksum: \"$SUM\")"
+          cat > "$TREE/README.md" <<EOF
+          CarryOnKit $V — pre-release SDK (ABI 1.$ABI), UNSIGNED / LOCAL-ONLY.
+          The remote xcframework is pinned by SwiftPM checksum; see SHA256SUMS-swift.txt.
+          EOF
+          cp "$TREE/Package.swift" "dist/Package-$V.swift"
+          (cd "$RUNNER_TEMP" && ditto -c -k --keepParent CarryOnKit "$GITHUB_WORKSPACE/dist/CarryOnKit-$V-spm.zip")
+          (cd dist && shasum -a 256 ./*.zip > SHA256SUMS-swift.txt)
+          cat dist/SHA256SUMS-swift.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: prerelease-swift
+          path: dist/
+          retention-days: 14
+
+  publish:
+    name: Publish GitHub pre-release (all assets + SHA256SUMS)
+    needs: [version, android, macos, swift]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      V: ${{ needs.version.outputs.version }}
+      TAG: ${{ needs.version.outputs.tag }}
+      IS_TAG: ${{ needs.version.outputs.is_tag }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download this run's artifacts
+        run: gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --dir dist
+      - name: Merge assets into one directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          find dist -type f -exec cp {} release-assets/ \;
+          ls -l release-assets
+      - name: Honest release notes (labels are law, §2)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > RELEASE_NOTES.md <<EOF
+          ## Carry-On $V — PRE-RELEASE (unsigned / ad-hoc)
+
+          All distributables from one tree: Android app (debug + unsigned release
+          APK, unsigned AAB), Kotlin SDK AAR (unsigned), macOS app (ad-hoc signed,
+          NOT notarized) as .zip + .dmg, and the Swift package with a
+          checksum-pinned prebuilt xcframework. SHA256SUMS-* covers every asset.
+
+          **Labels:** `UNSIGNED` (Android / AAR), `OBSERVED (LOCAL)` ad-hoc
+          (macOS). This is **not** PLAT-006 distribution signing or notarization;
+          no platform is "supported" — §30 acceptance is unrun (spec §2).
+          Install verification on a clean device / Mac is still required.
+          The Kiwix backend is not compiled in (licensing).
+
+          Tag: $TAG · run: $GITHUB_RUN_ID
+          EOF
+      - name: Create or update the pre-release
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber release-assets/*
+          else
+            EXTRA=""
+            if [ "$IS_TAG" = "true" ]; then EXTRA="--verify-tag"; fi
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease \
+              $EXTRA --title "Carry-On pre-release $V" \
+              --notes-file RELEASE_NOTES.md release-assets/*
+          fi
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName,url,assets --jq '{tag: .tagName, url: .url, assets: [.assets[].name]}'
