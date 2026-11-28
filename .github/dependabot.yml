@@ -50,3 +50,7 @@ updates:
     groups:
       android-minor-patch:
         update-types: [minor, patch]
+      # AGP majors (e.g. 10) are a migration, not a bump: one PR, its own group.
+      android-gradle-plugin:
+        patterns: ["com.android.*"]
+        update-types: [major]
